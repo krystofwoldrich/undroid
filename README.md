@@ -1,3 +1,72 @@
+## Changes in this fork
+
+This fork runs the same Android in **Node.js**, with no browser and no Docker. It adds a web viewer for the screen and an adb connection. The original project is [PycKamil/undroid](https://github.com/PycKamil/undroid). The original README starts after this section.
+
+New files:
+
+- `node/fetch-site-images.mjs`: downloads the prebuilt files that undroid.dev serves (kernel, initramfs, Alpine, `system.img`, `vendor.img`, the `/data` template). It joins the 1 MiB pieces back into whole images in `run/` and `distros/`.
+- `node/undroid-node.mjs`: boots Android in Node with the unkernel SDK (`createKernel`, kernel in a worker thread). It uses the same command line, disks and guest scripts as `web/android.js`. It starts the web viewer and the adb forward.
+
+### Run Android in Node
+
+Node 24 or newer.
+
+```sh
+npm install
+npm run fetch-images   # once: about 600 MB download, 1.6 GB on disk
+npm run node           # boots Android; "Android is ready" after about 30-60 s
+```
+
+`/data` is kept in `run/data.img`. It is made from the pre-booted template on the first start, so your changes stay after a restart. Stop with Ctrl-C, which flushes the disks first.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `CPUS` | `4` | Guest CPUs |
+| `MEM` | `2048` | Guest memory in MiB (the browser page uses 1024) |
+| `HTTP_PORT` | `8790` | Port of the web viewer |
+| `ADB_PORT` | `15555` | Host port for adb (127.0.0.1 only) |
+| `ADB_SECURE` | unset | `1` sets `ro.adb.secure=1` (adb keys and the "Allow USB debugging?" prompt) |
+
+Logs: `run/node-boot.log` (runner) and `run/node-console.log` (guest console).
+
+### Web viewer
+
+Open `http://localhost:8790/`. The server listens on all interfaces, so the same port also works from your local network or Tailscale.
+
+- Click to tap, drag to swipe. The Back, Home and Recents buttons send keys.
+- Frames are PNG images over HTTP long polling: the page sends the CRC32 of the last frame, and the server answers when the pixels change.
+- HTTP endpoints: `GET /frame.png?seq=<crc>`, `POST /tap?x=&y=` (0..1), `POST /swipe?x1=&y1=&x2=&y2=&ms=`, `POST /key?code=<Linux key code>`, `POST /exec` (shell command as the body, root in the guest; add `?android=1` to run it in Android's namespaces), `GET /status`.
+
+**Warning:** the viewer has no password. Anyone who can open the port can control the device and run root commands in the guest.
+
+### adb
+
+```sh
+adb connect 127.0.0.1:15555
+adb -s 127.0.0.1:15555 shell
+```
+
+How it works:
+
+1. The runner listens on `127.0.0.1:15555`. Each connection opens `vm.connect(5555)`, a TCP connection to the guest's loopback over vsock. The guest network is not used.
+2. Android shares the guest's network stack, so `adbd` on port 5555 receives the connection.
+3. After `sys.boot_completed=1`, the runner sets `service.adb.tcp.port=5555`, starts `adbd` through init, and adds your `~/.android/adbkey.pub` to `/data/misc/adb/adb_keys`.
+
+The runner changes its copy of `docker/android-init.sh` before it pushes it into the guest. The file in this repository is not changed:
+
+- **adbd fix:** the missing-binary pass in `android-init.sh` replaces services whose binary is missing with `/system/bin/true`. `init.usb.rc` names `/system/bin/adbd`, and the real binary is in the adbd APEX, so `adbd` was always stubbed. The runner skips `/system/bin/adbd` in that pass. Then init runs the real `adbd` and makes `/dev/socket/adbd`, which the debugging prompt needs. If init's `adbd` does not stay up, the runner starts `adbd` with `setsid` instead.
+- **`ADB_SECURE=1`:** adds `ro.adb.secure=1` to a bound copy of `vendor/build.prop`, the same way `android-init.sh` changes `ro.zygote`.
+
+With `ADB_SECURE=1`, a key in `adb_keys` connects at once. A new key shows `unauthorized`, and Android shows "Allow USB debugging?" after you unlock the screen. Without it, the image is `userdebug` with `ro.adb.secure` unset, so adb needs no key.
+
+### Limits in Node
+
+- Node has no WebGL, so Android draws in software (Mesa llvmpipe) on the emulated guest CPUs. In the browser, it draws through virgl on WebGL 2 (the GPU).
+- Measured on an M4 Pro: the Settings list draws about 6-16 fps, and the launcher's app drawer about 1 fps. A cold start of Settings takes about 11 s. The viewer showed every frame Android drew, and it did not change app start times.
+- `agent-device snapshot` fails on this image ("Android snapshot helper output could not be parsed"). Screenshots and coordinate taps work.
+
+---
+
 # <img src="web/favicon.svg" alt="" width="36" height="36" align="absmiddle"> Undroid
 
 Android 13, in the tab. [LineageOS 20](https://lineageos.org/) runs on a Linux kernel compiled to WebAssembly, with its own display. Nothing is streamed from a server.
